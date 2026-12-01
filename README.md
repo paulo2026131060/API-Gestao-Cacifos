@@ -205,8 +205,9 @@ Pending ──► Approved ──► Deposited ──► Collected
 | GET | `/api/lockers/free` | Cacifos livres (diálogo "Atribuir cacifo") |
 | GET | `/api/lockers/{id}` | Detalhe do cacifo, com os últimos 10 pedidos |
 | GET | `/api/lockers/{id}/events?limit=50` | Histórico do cacifo: ações do gestor e eventos do sensor (mais recente primeiro) |
+| GET | `/api/events?after_id=&type=&source=&locker_id=&request_id=&limit=100` | Feed global de eventos (todos os pedidos e cacifos), mais antigo primeiro; para notificações por polling |
 | POST | `/api/lockers/{id}/unlock` · `/lock` | Destranca / tranca o cacifo por downlink no ChirpStack (entregue após o próximo uplink) |
-| DELETE | `/api/requests/{id}` | Apaga um pedido `Pending`, `Rejected` ou `Collected` (e os eventos dele); ativo → 409 |
+| DELETE | `/api/requests/{id}` | Apaga um pedido `Pending`, `Rejected` ou `Collected` (o histórico fica); ativo → 409 |
 | DELETE | `/api/students/{student_number}` | Apaga o aluno e todos os pedidos dele (RGPD); com pedido ativo → 409 |
 | PUT | `/api/lockers/{id}/deactivate` · `/activate` | Desativa / reativa o cacifo (em vez de o apagar: o histórico fica). Com pedido ativo → 409 |
 | POST | `/uplink` | Recebe um evento do cacifo (modo Wi-Fi ou testes) |
@@ -275,11 +276,33 @@ Cada ação fica registada automaticamente, na mesma transação da ação:
 | `locker_assigned` / `locker_unassigned` | Atribuir, trocar ou retirar o cacifo | `manager` |
 | `unlock_requested` / `lock_requested` | Gestor pede para destrancar / trancar (downlink em fila) | `manager` |
 | `locker_deactivated` / `locker_activated` | Gestor desativa / reativa um cacifo | `manager` |
+| `request_deleted` | Gestor apaga um pedido (ou o aluno dele); os eventos anteriores do pedido ficam | `manager` |
 | `door_opened` / `door_closed` | A porta muda de estado (uplinks repetidos não geram eventos) | `sensor` |
 | `alert` | Começa um alerta de abertura forçada | `sensor` |
 
 Consultar: `GET /api/requests/{id}/events` e `GET /api/lockers/{id}/events`, ou no Neon
 `SELECT * FROM events ORDER BY id DESC;`. Os pedidos criados antes do histórico não têm eventos.
+
+#### Feed global de eventos (notificações na app)
+
+`GET /api/events` devolve os eventos de **todos** os pedidos e cacifos, do mais antigo para o mais
+recente, com o nome do aluno do pedido (`student`, `null` se o pedido foi apagado).
+
+- **Polling:** a app guarda o maior `id` que recebeu e pergunta de X em X segundos
+  `GET /api/events?after_id=<esse id>`. Lista vazia = nada de novo. Os ids nunca se repetem nem
+  andam para trás, por isso nenhum evento se perde nem aparece duas vezes.
+- **Sem `after_id`:** os últimos `limit` eventos (ecrã "Atividade recente").
+- **Filtros:** `type` (repetir para vários: `?type=alert&type=door_opened`), `source`
+  (`student_form`, `manager`, `sensor`), `locker_id`, `request_id`. Tipo desconhecido → 422.
+- **`limit`:** 1 a 500 (por omissão 100). Se vierem `limit` eventos, pode haver mais: pedir de novo
+  com o último id.
+
+```kotlin
+// Exemplo (app): notificar alertas e pedidos novos
+val novos = api.events(afterId = ultimoId)          // GET /api/events?after_id=...
+novos.forEach { if (it.eventType == "alert") notificar("Abertura forçada no cacifo ${it.lockerId}") }
+if (novos.isNotEmpty()) ultimoId = novos.last().id
+```
 
 ### Integração MQTT com o TTN (publish/subscribe)
 
@@ -422,14 +445,15 @@ Drivers: `psycopg[binary]` para `postgresql+psycopg://` (ou `psycopg2-binary` pa
   `status_changed`, `locker_assigned`, `locker_unassigned`, `door_opened`, `door_closed`, `alert`),
   `source` (`student_form`, `manager`, `sensor`), `request_id`, `locker_id`, `old_status`, `new_status`,
   `description`. Os eventos do sensor só são gravados quando a porta muda ou o alerta começa.
-  Apagar um pedido apaga os eventos dele.
+  Apagar um pedido (ou um aluno) **não apaga** os eventos: ficam com o número do pedido antigo e
+  é gravado um evento `request_deleted`. Os eventos não guardam nomes nem números de aluno.
 
 Relações e regras na base de dados:
 
 ```
 students.student_number ◄── requests.student_number   (ON UPDATE CASCADE)
 lockers.id              ◄── requests.locker_id
-requests.id             ◄── events.request_id          (ON DELETE CASCADE)
+requests.id             ┄┄┄ events.request_id          (sem chave estrangeira: o histórico fica)
 lockers.id              ◄── events.locker_id           (ON DELETE SET NULL)
 ```
 

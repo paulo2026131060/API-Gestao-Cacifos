@@ -48,9 +48,10 @@ CREATE TABLE events (
     event_type  VARCHAR(30) NOT NULL,  -- request_created, status_changed, locker_assigned,
                                        -- locker_unassigned, door_opened, door_closed, alert,
                                        -- unlock_requested, lock_requested,
-                                       -- locker_activated, locker_deactivated
+                                       -- locker_activated, locker_deactivated, request_deleted
     source      VARCHAR(20) NOT NULL,  -- student_form, manager, sensor
-    request_id  INTEGER REFERENCES requests(id) ON DELETE CASCADE,
+    request_id  INTEGER,               -- no foreign key on purpose: when a request is
+                                       -- deleted, its events stay with the old id
     locker_id   INTEGER REFERENCES lockers(id)  ON DELETE SET NULL,
     old_status  VARCHAR(20),           -- only in status_changed
     new_status  VARCHAR(20),
@@ -93,3 +94,6 @@ INSERT INTO requests (student, student_number, material) VALUES ('Test Student',
 
 -- Deactivate lockers instead of deleting them (already applied on Neon, 2026-12-01):
 -- ALTER TABLE lockers ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE;
+
+-- Keep the events of deleted requests (already applied on Neon, 2026-12-01):
+-- ALTER TABLE events DROP CONSTRAINT events_request_id_fkey;

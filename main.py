@@ -35,6 +35,13 @@ from mqtt_ttn import iniciar_mqtt, parar_mqtt
 
 RequestStatus = Literal["Pending", "Approved", "Rejected", "Deposited", "Collected"]
 LockerFilter = Literal["free", "occupied", "alert"]
+EventType = Literal[
+    "request_created", "status_changed", "request_deleted",
+    "locker_assigned", "locker_unassigned", "locker_activated", "locker_deactivated",
+    "door_opened", "door_closed", "alert",
+    "unlock_requested", "lock_requested",
+]
+EventSource = Literal["student_form", "manager", "sensor"]
 
 
 @asynccontextmanager
@@ -401,14 +408,25 @@ def unassign_locker(request_id: int):
     return {"success": True}
 
 
+def log_request_deleted(conn, request, reason: str):
+    """The events of a deleted request are kept (events.request_id has no
+    foreign key, so it still holds the old id); this event records the delete.
+    The description has no personal data (GDPR)."""
+    log_event(conn, "request_deleted", "manager",
+              request_id=request["id"], locker_id=request["locker_id"],
+              old_status=request["status"],
+              description=f"Request #{request['id']} deleted ({reason})")
+
+
 @app.delete("/api/requests/{request_id}", dependencies=manager_only)
 def delete_request(request_id: int):
     """Deletes a request that is not active (Pending, Rejected or Collected).
-    Its events are deleted too (ON DELETE CASCADE). Approved/Deposited requests
-    hold a locker (and maybe an item), so they cannot be deleted."""
+    Its history (events) is kept. Approved/Deposited requests hold a locker
+    (and maybe an item), so they cannot be deleted."""
     with engine.begin() as conn:
         request = get_request(conn, request_id)
         require_status(request, "Pending", "Rejected", "Collected")
+        log_request_deleted(conn, request, "by the manager")
         conn.execute(text("DELETE FROM requests WHERE id = :id"), {"id": request_id})
     return {"success": True}
 
@@ -419,9 +437,10 @@ def delete_request(request_id: int):
 
 @app.delete("/api/students/{student_number}", dependencies=manager_only)
 def delete_student(student_number: str):
-    """Deletes a student and all their requests (and the events of those
-    requests), e.g. at the student's request (GDPR). Not allowed while the
-    student has an active request (Approved or Deposited)."""
+    """Deletes a student and all their requests, e.g. at the student's request
+    (GDPR). The history (events) of those requests is kept: events hold no
+    names or student numbers. Not allowed while the student has an active
+    request (Approved or Deposited)."""
     with engine.begin() as conn:
         student = conn.execute(
             text("SELECT id FROM students WHERE student_number = :n FOR UPDATE"),
@@ -443,12 +462,17 @@ def delete_student(student_number: str):
                 detail="The student has an active request (Approved or Deposited): finish it first",
             )
 
-        deleted_requests = conn.execute(
-            text("DELETE FROM requests WHERE student_number = :n"), {"n": student_number}
-        ).rowcount
+        requests = conn.execute(
+            text("SELECT id, status, locker_id FROM requests WHERE student_number = :n"),
+            {"n": student_number},
+        ).mappings().all()
+        for request in requests:
+            log_request_deleted(conn, request, "together with its student")
+
+        conn.execute(text("DELETE FROM requests WHERE student_number = :n"), {"n": student_number})
         conn.execute(text("DELETE FROM students WHERE student_number = :n"), {"n": student_number})
 
-    return {"success": True, "deleted_requests": deleted_requests}
+    return {"success": True, "deleted_requests": len(requests)}
 
 
 # ---------------------------------------------------------------------------
@@ -591,15 +615,78 @@ SQL_EVENTS = """
 """
 
 
+@app.get("/api/events", dependencies=manager_only)
+def events_feed(
+    after_id: int | None = Query(None, ge=0, description="Only events with id > after_id"),
+    event_types: list[EventType] | None = Query(
+        None, alias="type", description="Repeat for several: ?type=alert&type=door_opened"),
+    source: EventSource | None = None,
+    locker_id: int | None = None,
+    request_id: int | None = None,
+    limit: int = Query(100, ge=1, le=500),
+):
+    """Global feed of events (all requests and lockers), oldest first.
+
+    Polling: the app keeps the highest id it received and asks
+    GET /api/events?after_id=<that id>; an empty list means nothing new.
+    Ids never repeat or go back, so no event is lost or shown twice.
+    Without after_id: the latest `limit` events (e.g. "Recent activity").
+    If more than `limit` new events exist, ask again with the last id.
+
+    `student` is the name on the request (null if the request was deleted).
+    """
+    conditions = []
+    params: dict = {"limit": limit}
+    if after_id is not None:
+        conditions.append("e.id > :after_id")
+        params["after_id"] = after_id
+    if event_types:
+        conditions.append("e.event_type = ANY(:types)")
+        params["types"] = list(event_types)
+    if source:
+        conditions.append("e.source = :source")
+        params["source"] = source
+    if locker_id is not None:
+        conditions.append("e.locker_id = :locker_id")
+        params["locker_id"] = locker_id
+    if request_id is not None:
+        conditions.append("e.request_id = :request_id")
+        params["request_id"] = request_id
+    where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    # With after_id: the next events in order. Without it: the latest ones
+    # (picked newest-first, then returned oldest-first like the other case).
+    inner_order = "ASC" if after_id is not None else "DESC"
+    sql = f"""
+        SELECT * FROM (
+            SELECT e.id, e.event_date, e.event_type, e.source, e.request_id, e.locker_id,
+                   e.old_status, e.new_status, e.description,
+                   r.student
+            FROM events e
+            LEFT JOIN requests r ON r.id = e.request_id
+            {where}
+            ORDER BY e.id {inner_order}
+            LIMIT :limit
+        ) AS feed
+        ORDER BY id ASC
+    """
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(sql), params).mappings().all()
+    return [dict(row) for row in rows]
+
+
 @app.get("/api/requests/{request_id}/events", dependencies=manager_only)
 def request_events(request_id: int):
-    """History of a request, oldest first."""
+    """History of a request, oldest first. Also works for a deleted request
+    (its events are kept); 404 only if there is no request and no events."""
     with engine.connect() as conn:
-        get_request(conn, request_id)   # 404 if it does not exist
         rows = conn.execute(
             text(SQL_EVENTS + " WHERE request_id = :id ORDER BY event_date ASC, id ASC"),
             {"id": request_id},
         ).mappings().all()
+        if not rows:
+            get_request(conn, request_id)   # 404 if it does not exist
     return [dict(row) for row in rows]
 
 
