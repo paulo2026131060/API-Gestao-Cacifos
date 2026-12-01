@@ -201,11 +201,14 @@ Pending ──► Approved ──► Deposited ──► Collected
 | PUT | `/api/requests/{id}/collected` | Deposited → Collected (liberta o cacifo) |
 | PUT | `/api/requests/{id}/locker/{locker_id}` | Atribui ou troca o cacifo de um pedido Approved |
 | PUT | `/api/requests/{id}/unassign` | Retira o cacifo de um pedido Approved |
-| GET | `/api/lockers?status=free\|occupied\|alert` | Todos os cacifos, com estado do hardware e pedido/aluno ativo |
+| GET | `/api/lockers?status=free\|occupied\|alert&include_inactive=` | Cacifos ativos (com `include_inactive=true`, também os desativados), com estado do hardware e pedido/aluno ativo |
 | GET | `/api/lockers/free` | Cacifos livres (diálogo "Atribuir cacifo") |
 | GET | `/api/lockers/{id}` | Detalhe do cacifo, com os últimos 10 pedidos |
 | GET | `/api/lockers/{id}/events?limit=50` | Histórico do cacifo: ações do gestor e eventos do sensor (mais recente primeiro) |
 | POST | `/api/lockers/{id}/unlock` · `/lock` | Destranca / tranca o cacifo por downlink no ChirpStack (entregue após o próximo uplink) |
+| DELETE | `/api/requests/{id}` | Apaga um pedido `Pending`, `Rejected` ou `Collected` (e os eventos dele); ativo → 409 |
+| DELETE | `/api/students/{student_number}` | Apaga o aluno e todos os pedidos dele (RGPD); com pedido ativo → 409 |
+| PUT | `/api/lockers/{id}/deactivate` · `/activate` | Desativa / reativa o cacifo (em vez de o apagar: o histórico fica). Com pedido ativo → 409 |
 | POST | `/uplink` | Recebe um evento do cacifo (modo Wi-Fi ou testes) |
 
 Respostas de erro:
@@ -271,6 +274,7 @@ Cada ação fica registada automaticamente, na mesma transação da ação:
 | `status_changed` | Aprovar, rejeitar, depositar, levantar (guarda `old_status` → `new_status`) | `manager` |
 | `locker_assigned` / `locker_unassigned` | Atribuir, trocar ou retirar o cacifo | `manager` |
 | `unlock_requested` / `lock_requested` | Gestor pede para destrancar / trancar (downlink em fila) | `manager` |
+| `locker_deactivated` / `locker_activated` | Gestor desativa / reativa um cacifo | `manager` |
 | `door_opened` / `door_closed` | A porta muda de estado (uplinks repetidos não geram eventos) | `sensor` |
 | `alert` | Começa um alerta de abertura forçada | `sensor` |
 

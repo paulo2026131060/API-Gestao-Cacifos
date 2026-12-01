@@ -9,6 +9,7 @@ CREATE TABLE lockers (
     has_item BOOLEAN NOT NULL DEFAULT FALSE,       -- item detected inside
     alert BOOLEAN NOT NULL DEFAULT FALSE,
     dev_eui VARCHAR(16) UNIQUE,
+    active BOOLEAN NOT NULL DEFAULT TRUE,          -- false = deactivated (hidden, history kept)
     last_communication TIMESTAMPTZ NULL
 );
 
@@ -46,7 +47,8 @@ CREATE TABLE events (
     event_date  TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
     event_type  VARCHAR(30) NOT NULL,  -- request_created, status_changed, locker_assigned,
                                        -- locker_unassigned, door_opened, door_closed, alert,
-                                       -- unlock_requested, lock_requested
+                                       -- unlock_requested, lock_requested,
+                                       -- locker_activated, locker_deactivated
     source      VARCHAR(20) NOT NULL,  -- student_form, manager, sensor
     request_id  INTEGER REFERENCES requests(id) ON DELETE CASCADE,
     locker_id   INTEGER REFERENCES lockers(id)  ON DELETE SET NULL,
@@ -88,3 +90,6 @@ INSERT INTO requests (student, student_number, material) VALUES ('Test Student',
 -- CREATE INDEX requests_locker_id_idx ON requests (locker_id);
 -- ALTER TABLE students ALTER COLUMN student_number SET NOT NULL;
 -- ALTER TABLE students ADD CONSTRAINT students_nfc_uid_key UNIQUE (nfc_uid);
+
+-- Deactivate lockers instead of deleting them (already applied on Neon, 2026-12-01):
+-- ALTER TABLE lockers ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE;

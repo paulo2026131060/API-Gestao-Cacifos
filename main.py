@@ -175,6 +175,7 @@ def dashboard():
                 COUNT(*) FILTER (WHERE occupied)     AS occupied,
                 COUNT(*) FILTER (WHERE alert)        AS alerts
             FROM lockers
+            WHERE active                                  -- deactivated lockers do not count
         """)).mappings().one()
 
     return {
@@ -336,11 +337,13 @@ def assign_locker(request_id: int, locker_id: int):
         if request["locker_id"] == locker_id:
             return {"success": True}
 
-        exists = conn.execute(
-            text("SELECT 1 FROM lockers WHERE id = :id"), {"id": locker_id}
+        target = conn.execute(
+            text("SELECT active FROM lockers WHERE id = :id"), {"id": locker_id}
         ).first()
-        if exists is None:
+        if target is None:
             raise HTTPException(status_code=404, detail="Locker not found")
+        if not target.active:
+            raise HTTPException(status_code=409, detail="The locker is deactivated")
 
         # Occupy the locker only if it is still free, in a single operation.
         # This way two managers at the same time never get the same locker.
@@ -398,6 +401,56 @@ def unassign_locker(request_id: int):
     return {"success": True}
 
 
+@app.delete("/api/requests/{request_id}", dependencies=manager_only)
+def delete_request(request_id: int):
+    """Deletes a request that is not active (Pending, Rejected or Collected).
+    Its events are deleted too (ON DELETE CASCADE). Approved/Deposited requests
+    hold a locker (and maybe an item), so they cannot be deleted."""
+    with engine.begin() as conn:
+        request = get_request(conn, request_id)
+        require_status(request, "Pending", "Rejected", "Collected")
+        conn.execute(text("DELETE FROM requests WHERE id = :id"), {"id": request_id})
+    return {"success": True}
+
+
+# ---------------------------------------------------------------------------
+# STUDENTS
+# ---------------------------------------------------------------------------
+
+@app.delete("/api/students/{student_number}", dependencies=manager_only)
+def delete_student(student_number: str):
+    """Deletes a student and all their requests (and the events of those
+    requests), e.g. at the student's request (GDPR). Not allowed while the
+    student has an active request (Approved or Deposited)."""
+    with engine.begin() as conn:
+        student = conn.execute(
+            text("SELECT id FROM students WHERE student_number = :n FOR UPDATE"),
+            {"n": student_number},
+        ).first()
+        if student is None:
+            raise HTTPException(status_code=404, detail="Student not found")
+
+        active = conn.execute(
+            text("""
+                SELECT COUNT(*) FROM requests
+                WHERE student_number = :n AND status IN ('Approved', 'Deposited')
+            """),
+            {"n": student_number},
+        ).scalar()
+        if active:
+            raise HTTPException(
+                status_code=409,
+                detail="The student has an active request (Approved or Deposited): finish it first",
+            )
+
+        deleted_requests = conn.execute(
+            text("DELETE FROM requests WHERE student_number = :n"), {"n": student_number}
+        ).rowcount
+        conn.execute(text("DELETE FROM students WHERE student_number = :n"), {"n": student_number})
+
+    return {"success": True, "deleted_requests": deleted_requests}
+
+
 # ---------------------------------------------------------------------------
 # LOCKERS
 # ---------------------------------------------------------------------------
@@ -406,6 +459,7 @@ def unassign_locker(request_id: int):
 SQL_LOCKERS = """
     SELECT
         l.id,
+        l.active,
         l.occupied,
         l.door_open,
         l.locked,
@@ -424,15 +478,22 @@ SQL_LOCKERS = """
 
 
 @app.get("/api/lockers", dependencies=manager_only)
-def list_lockers(status: LockerFilter | None = None):
-    """All lockers, with an optional filter: free, occupied or alert."""
-    sql = SQL_LOCKERS
+def list_lockers(status: LockerFilter | None = None, include_inactive: bool = False):
+    """Active lockers, with an optional filter: free, occupied or alert.
+    include_inactive=true also returns the deactivated ones."""
+    conditions = []
+    if not include_inactive:
+        conditions.append("l.active")
     if status == "free":
-        sql += " WHERE NOT l.occupied"
+        conditions.append("NOT l.occupied")
     elif status == "occupied":
-        sql += " WHERE l.occupied"
+        conditions.append("l.occupied")
     elif status == "alert":
-        sql += " WHERE l.alert"
+        conditions.append("l.alert")
+
+    sql = SQL_LOCKERS
+    if conditions:
+        sql += " WHERE " + " AND ".join(conditions)
     sql += " ORDER BY l.id"
 
     with engine.connect() as conn:
@@ -443,8 +504,8 @@ def list_lockers(status: LockerFilter | None = None):
 
 @app.get("/api/lockers/free", dependencies=manager_only)
 def free_lockers():
-    """For the app's "Assign locker" dialog."""
-    return list_lockers("free")
+    """For the app's "Assign locker" dialog (only active lockers)."""
+    return list_lockers("free", include_inactive=False)
 
 
 @app.get("/api/lockers/{locker_id}", dependencies=manager_only)
@@ -471,6 +532,56 @@ def locker_detail(locker_id: int):
     result = dict(locker)
     result["history"] = [dict(h) for h in history]
     return result
+
+
+def set_locker_active(locker_id: int, active: bool):
+    """Deactivating instead of deleting keeps the history of the requests that
+    used the locker (requests.locker_id still points to it)."""
+    with engine.begin() as conn:
+        locker = conn.execute(
+            text("SELECT id, active, occupied FROM lockers WHERE id = :id FOR UPDATE"),
+            {"id": locker_id},
+        ).mappings().first()
+        if locker is None:
+            raise HTTPException(status_code=404, detail="Locker not found")
+        if locker["active"] == active:
+            return {"success": True}   # already in that state
+
+        # Check the requests too, not only the "occupied" flag (it can be out of
+        # sync after manual edits in Neon)
+        has_active_request = conn.execute(
+            text("""
+                SELECT 1 FROM requests
+                WHERE locker_id = :id AND status IN ('Approved', 'Deposited')
+                LIMIT 1
+            """),
+            {"id": locker_id},
+        ).first() is not None
+        if not active and (locker["occupied"] or has_active_request):
+            raise HTTPException(
+                status_code=409,
+                detail="The locker has an active request: finish or unassign it before deactivating",
+            )
+
+        conn.execute(
+            text("UPDATE lockers SET active = :active WHERE id = :id"),
+            {"active": active, "id": locker_id},
+        )
+        log_event(conn, "locker_activated" if active else "locker_deactivated", "manager",
+                  locker_id=locker_id)
+
+    return {"success": True}
+
+
+@app.put("/api/lockers/{locker_id}/deactivate", dependencies=manager_only)
+def deactivate_locker(locker_id: int):
+    """Hides the locker from the lists and from assignment (history is kept)."""
+    return set_locker_active(locker_id, False)
+
+
+@app.put("/api/lockers/{locker_id}/activate", dependencies=manager_only)
+def activate_locker(locker_id: int):
+    return set_locker_active(locker_id, True)
 
 
 SQL_EVENTS = """
