@@ -55,9 +55,20 @@ def converter_para_formato_ttn(dados: dict) -> dict | None:
     if not descodificado:
         return None   # sem codec no device profile, ou uplink sem dados
 
+    # Qualidade do sinal (gateway que recebeu) e spreading factor, nos nomes do TTN
+    gateway = (dados.get("rxInfo") or [{}])[0]
+    tx = dados.get("txInfo") or {}
+    lora = (tx.get("modulation") or {}).get("lora") or tx.get("loRaModulationInfo") or {}
+
     return {
         "end_device_ids": {"device_id": nome, "dev_eui": _dev_eui_em_hex(dev_eui)},
-        "uplink_message": {"decoded_payload": descodificado},
+        "uplink_message": {
+            "decoded_payload": descodificado,
+            "rx_metadata": [{"rssi": gateway.get("rssi"),
+                             "snr": gateway.get("snr", gateway.get("loRaSNR"))}],
+            "settings": {"data_rate": {"lora": {"spreading_factor": lora.get("spreadingFactor")}}},
+            "received_at": dados.get("time"),
+        },
     }
 
 

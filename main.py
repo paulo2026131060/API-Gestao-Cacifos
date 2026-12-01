@@ -4,14 +4,16 @@
 #   python -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
 #
 #   .\.venv\Scripts\python.exe -m uvicorn main:app --host 0.0.0.0 --port 8000 --reload
-# Simulate a TTN uplink to test the API without the XIAO:
-#   Invoke-RestMethod -Uri http://localhost:8000/uplink -Method Post -ContentType "application/json" -Body '{"end_device_ids":{"device_id":"cacifo-01-abp","dev_eui":"70B3D57ED0079EC6"},"uplink_message":{"decoded_payload":{"porta":"ABERTA","trinco":"DESTRANCADO","alerta":false,"ocupado":false}}}'
+# Simulate a TTN uplink to test the API without the XIAO (needs UPLINK_API_KEY from .env):
+#   Invoke-RestMethod -Uri http://localhost:8000/uplink -Method Post -ContentType "application/json" -Headers @{ "X-Uplink-Key" = "<UPLINK_API_KEY>" } -Body '{"end_device_ids":{"device_id":"cacifo-01-abp","dev_eui":"70B3D57ED0079EC6"},"uplink_message":{"decoded_payload":{"porta":"ABERTA","trinco":"DESTRANCADO","alerta":false,"ocupado":false}}}'
 #
 # Request lifecycle:
 #   Pending -> Approved -> Deposited -> Collected
 #   Pending -> Rejected
 #   (only Approved requests get a locker; Collected frees the locker)
 
+import hashlib
+import html
 import os
 import secrets
 from contextlib import asynccontextmanager
@@ -28,6 +30,7 @@ from sqlalchemy import text
 from sqlalchemy.exc import IntegrityError
 
 from database import engine
+from email_brevo import EmailError, email_do_aluno, enviar_email
 from mqtt_chirpstack import (DownlinkError, enviar_downlink, iniciar_mqtt_chirpstack,
                              parar_mqtt_chirpstack)
 from mqtt_ttn import iniciar_mqtt, parar_mqtt
@@ -35,6 +38,14 @@ from mqtt_ttn import iniciar_mqtt, parar_mqtt
 
 RequestStatus = Literal["Pending", "Approved", "Rejected", "Deposited", "Collected"]
 LockerFilter = Literal["free", "occupied", "alert"]
+EventType = Literal[
+    "request_created", "status_changed", "request_deleted",
+    "locker_assigned", "locker_unassigned", "locker_activated", "locker_deactivated",
+    "door_opened", "door_closed", "alert",
+    "unlock_requested", "lock_requested",
+    "pin_sent", "pin_email_failed", "rejection_sent", "rejection_email_failed",
+]
+EventSource = Literal["student_form", "manager", "sensor"]
 
 
 @asynccontextmanager
@@ -293,16 +304,136 @@ def approve(request_id: int):
 
 @app.put("/api/requests/{request_id}/reject", dependencies=manager_only)
 def reject(request_id: int):
+    """Rejects a Pending request and emails the student asking them to submit
+    a new request. If the email fails, the request is still Rejected."""
     with engine.begin() as conn:
         request = get_request(conn, request_id)
         require_status(request, "Pending")
         set_status(conn, request, "Rejected")
-    return {"success": True}
+    return {"success": True, "email": email_rejection(request_id)}
+
+
+# ---------------------------------------------------------------------------
+# EMAILS TO THE STUDENT (<number>@estudantes.ips.pt, through Brevo)
+# Sent after the database transaction, so a failing email never undoes the
+# status change; the outcome is recorded in the history.
+# ---------------------------------------------------------------------------
+
+def email_student(request_id: int, kind: str, build) -> str:
+    """kind: "pin" or "rejection" (events <kind>_sent / <kind>_email_failed).
+    build(request) returns (subject, text, html). Returns "sent", "failed"
+    or "no_email"."""
+    with engine.connect() as conn:
+        request = conn.execute(
+            text("SELECT id, student, student_number, material, locker_id FROM requests WHERE id = :id"),
+            {"id": request_id},
+        ).mappings().one()
+
+    if not request["student_number"]:
+        outcome, description = "no_email", "The request has no student number: no email sent"
+    else:
+        subject, body, page = build(request)
+        try:
+            enviar_email(email_do_aluno(request["student_number"]), subject, body, page)
+            outcome, description = "sent", f"Email sent to the student ({kind})"
+        except EmailError as error:
+            outcome, description = "failed", f"Could not email the student ({kind}): {error}"
+            print(f"[EMAIL] {description}", flush=True)
+
+    with engine.begin() as conn:
+        log_event(conn, f"{kind}_sent" if outcome == "sent" else f"{kind}_email_failed", "manager",
+                  request_id=request_id, locker_id=request["locker_id"], description=description)
+    return outcome
+
+
+def first_name(request) -> str:
+    return request["student"].split()[0]
+
+
+def email_rejection(request_id: int) -> str:
+    def build(request):
+        name, material = first_name(request), request["material"]
+        form = os.getenv("FORM_URL", "").strip()
+        how = f"através do formulário: {form}" if form else "através do formulário de pedidos"
+        body = (
+            f"Olá {name},\n\n"
+            f"O seu pedido #{request['id']} não pôde ser aceite:\n  {material}\n\n"
+            f"Por favor, submeta um novo pedido {how}.\n\n"
+            "Cacifos UNIPS"
+        )
+        link = (f'<a href="{html.escape(form)}">formulário de pedidos</a>' if form
+                else "formulário de pedidos")
+        page = (
+            f"<p>Olá {html.escape(name)},</p>"
+            f"<p>O seu pedido <b>#{request['id']}</b> não pôde ser aceite:<br>{html.escape(material)}</p>"
+            f"<p>Por favor, submeta um novo pedido através do {link}.</p><p>Cacifos UNIPS</p>"
+        )
+        return f"Pedido #{request['id']} não aceite", body, page
+    return email_student(request_id, "rejection", build)
+
+
+# ---------------------------------------------------------------------------
+# PIN to collect the item (emailed to the student when the request is Deposited)
+# Only a salted, slow hash is stored (pbkdf2): a 6-digit PIN has only 10^6
+# values, so a plain hash could be brute-forced if the database leaked.
+# ---------------------------------------------------------------------------
+
+PIN_ITERATIONS = 200_000
+
+
+def hash_pin(pin: str) -> str:
+    salt = secrets.token_bytes(16)
+    digest = hashlib.pbkdf2_hmac("sha256", pin.encode(), salt, PIN_ITERATIONS)
+    return f"pbkdf2_sha256${PIN_ITERATIONS}${salt.hex()}${digest.hex()}"
+
+
+def verify_pin(pin: str, stored: str | None) -> bool:
+    """For the PIN validation (keypad or web page), still to be decided."""
+    if not stored:
+        return False
+    _, iterations, salt, digest = stored.split("$")
+    candidate = hashlib.pbkdf2_hmac("sha256", pin.encode(), bytes.fromhex(salt), int(iterations))
+    return secrets.compare_digest(candidate.hex(), digest)
+
+
+def new_pin(conn, request_id: int) -> str:
+    """Generates a new PIN, stores only its hash and returns the PIN (in clear,
+    only to put it in the email). A new PIN replaces the previous one."""
+    pin = f"{secrets.randbelow(10**6):06d}"
+    conn.execute(
+        text("UPDATE requests SET pin_hash = :h, pin_created_at = CURRENT_TIMESTAMP WHERE id = :id"),
+        {"h": hash_pin(pin), "id": request_id},
+    )
+    return pin
+
+
+def email_pin(request_id: int, pin: str) -> str:
+    """Emails the PIN to the student (events pin_sent / pin_email_failed)."""
+    def build(request):
+        name, locker, material = first_name(request), request["locker_id"], request["material"]
+        body = (
+            f"Olá {name},\n\n"
+            f"O material que pediu já está no cacifo {locker}:\n  {material}\n\n"
+            f"PIN para abrir o cacifo: {pin}\n\n"
+            "Não partilhe este PIN. Só é válido para este pedido.\n\n"
+            "Cacifos UNIPS"
+        )
+        page = (
+            f"<p>Olá {html.escape(name)},</p>"
+            f"<p>O material que pediu já está no <b>cacifo {locker}</b>:<br>{html.escape(material)}</p>"
+            f"<p>PIN para abrir o cacifo:</p>"
+            f"<p style=\"font-size:28px;font-weight:bold;letter-spacing:6px;color:#009697\">{pin}</p>"
+            "<p>Não partilhe este PIN. Só é válido para este pedido.</p><p>Cacifos UNIPS</p>"
+        )
+        return f"Material pronto a ser levantado no cacifo {locker}", body, page
+    return email_student(request_id, "pin", build)
 
 
 @app.put("/api/requests/{request_id}/deposited", dependencies=manager_only)
 def deposited(request_id: int):
-    """The item was placed in the assigned locker."""
+    """The item was placed in the assigned locker. A PIN is generated and
+    emailed to the student (<number>@estudantes.ips.pt). If the email fails,
+    the request is still Deposited: use POST .../resend-pin."""
     with engine.begin() as conn:
         request = get_request(conn, request_id)
         require_status(request, "Approved")
@@ -312,7 +443,22 @@ def deposited(request_id: int):
                 detail="Assign a locker to the request before marking it as deposited",
             )
         set_status(conn, request, "Deposited")
-    return {"success": True}
+        pin = new_pin(conn, request_id)
+    return {"success": True, "pin_email": email_pin(request_id, pin)}
+
+
+@app.post("/api/requests/{request_id}/resend-pin", dependencies=manager_only)
+def resend_pin(request_id: int):
+    """Generates a NEW PIN for a Deposited request and emails it (the old one
+    stops working: only hashes are stored, so it cannot be sent again)."""
+    with engine.begin() as conn:
+        request = get_request(conn, request_id)
+        require_status(request, "Deposited")
+        pin = new_pin(conn, request_id)
+    outcome = email_pin(request_id, pin)
+    if outcome != "sent":
+        raise HTTPException(status_code=502, detail=f"The PIN could not be emailed ({outcome})")
+    return {"success": True, "pin_email": outcome}
 
 
 @app.put("/api/requests/{request_id}/collected", dependencies=manager_only)
@@ -324,6 +470,8 @@ def collected(request_id: int):
         require_status(request, "Deposited")
         set_status(conn, request, "Collected")
         free_locker(conn, request["locker_id"])
+        conn.execute(text("UPDATE requests SET pin_hash = NULL WHERE id = :id"),   # PIN stops working
+                     {"id": request_id})
     return {"success": True}
 
 
@@ -401,14 +549,25 @@ def unassign_locker(request_id: int):
     return {"success": True}
 
 
+def log_request_deleted(conn, request, reason: str):
+    """The events of a deleted request are kept (events.request_id has no
+    foreign key, so it still holds the old id); this event records the delete.
+    The description has no personal data (GDPR)."""
+    log_event(conn, "request_deleted", "manager",
+              request_id=request["id"], locker_id=request["locker_id"],
+              old_status=request["status"],
+              description=f"Request #{request['id']} deleted ({reason})")
+
+
 @app.delete("/api/requests/{request_id}", dependencies=manager_only)
 def delete_request(request_id: int):
     """Deletes a request that is not active (Pending, Rejected or Collected).
-    Its events are deleted too (ON DELETE CASCADE). Approved/Deposited requests
-    hold a locker (and maybe an item), so they cannot be deleted."""
+    Its history (events) is kept. Approved/Deposited requests hold a locker
+    (and maybe an item), so they cannot be deleted."""
     with engine.begin() as conn:
         request = get_request(conn, request_id)
         require_status(request, "Pending", "Rejected", "Collected")
+        log_request_deleted(conn, request, "by the manager")
         conn.execute(text("DELETE FROM requests WHERE id = :id"), {"id": request_id})
     return {"success": True}
 
@@ -419,9 +578,10 @@ def delete_request(request_id: int):
 
 @app.delete("/api/students/{student_number}", dependencies=manager_only)
 def delete_student(student_number: str):
-    """Deletes a student and all their requests (and the events of those
-    requests), e.g. at the student's request (GDPR). Not allowed while the
-    student has an active request (Approved or Deposited)."""
+    """Deletes a student and all their requests, e.g. at the student's request
+    (GDPR). The history (events) of those requests is kept: events hold no
+    names or student numbers. Not allowed while the student has an active
+    request (Approved or Deposited)."""
     with engine.begin() as conn:
         student = conn.execute(
             text("SELECT id FROM students WHERE student_number = :n FOR UPDATE"),
@@ -443,12 +603,17 @@ def delete_student(student_number: str):
                 detail="The student has an active request (Approved or Deposited): finish it first",
             )
 
-        deleted_requests = conn.execute(
-            text("DELETE FROM requests WHERE student_number = :n"), {"n": student_number}
-        ).rowcount
+        requests = conn.execute(
+            text("SELECT id, status, locker_id FROM requests WHERE student_number = :n"),
+            {"n": student_number},
+        ).mappings().all()
+        for request in requests:
+            log_request_deleted(conn, request, "together with its student")
+
+        conn.execute(text("DELETE FROM requests WHERE student_number = :n"), {"n": student_number})
         conn.execute(text("DELETE FROM students WHERE student_number = :n"), {"n": student_number})
 
-    return {"success": True, "deleted_requests": deleted_requests}
+    return {"success": True, "deleted_requests": len(requests)}
 
 
 # ---------------------------------------------------------------------------
@@ -591,15 +756,78 @@ SQL_EVENTS = """
 """
 
 
+@app.get("/api/events", dependencies=manager_only)
+def events_feed(
+    after_id: int | None = Query(None, ge=0, description="Only events with id > after_id"),
+    event_types: list[EventType] | None = Query(
+        None, alias="type", description="Repeat for several: ?type=alert&type=door_opened"),
+    source: EventSource | None = None,
+    locker_id: int | None = None,
+    request_id: int | None = None,
+    limit: int = Query(100, ge=1, le=500),
+):
+    """Global feed of events (all requests and lockers), oldest first.
+
+    Polling: the app keeps the highest id it received and asks
+    GET /api/events?after_id=<that id>; an empty list means nothing new.
+    Ids never repeat or go back, so no event is lost or shown twice.
+    Without after_id: the latest `limit` events (e.g. "Recent activity").
+    If more than `limit` new events exist, ask again with the last id.
+
+    `student` is the name on the request (null if the request was deleted).
+    """
+    conditions = []
+    params: dict = {"limit": limit}
+    if after_id is not None:
+        conditions.append("e.id > :after_id")
+        params["after_id"] = after_id
+    if event_types:
+        conditions.append("e.event_type = ANY(:types)")
+        params["types"] = list(event_types)
+    if source:
+        conditions.append("e.source = :source")
+        params["source"] = source
+    if locker_id is not None:
+        conditions.append("e.locker_id = :locker_id")
+        params["locker_id"] = locker_id
+    if request_id is not None:
+        conditions.append("e.request_id = :request_id")
+        params["request_id"] = request_id
+    where = (" WHERE " + " AND ".join(conditions)) if conditions else ""
+
+    # With after_id: the next events in order. Without it: the latest ones
+    # (picked newest-first, then returned oldest-first like the other case).
+    inner_order = "ASC" if after_id is not None else "DESC"
+    sql = f"""
+        SELECT * FROM (
+            SELECT e.id, e.event_date, e.event_type, e.source, e.request_id, e.locker_id,
+                   e.old_status, e.new_status, e.description,
+                   r.student
+            FROM events e
+            LEFT JOIN requests r ON r.id = e.request_id
+            {where}
+            ORDER BY e.id {inner_order}
+            LIMIT :limit
+        ) AS feed
+        ORDER BY id ASC
+    """
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(sql), params).mappings().all()
+    return [dict(row) for row in rows]
+
+
 @app.get("/api/requests/{request_id}/events", dependencies=manager_only)
 def request_events(request_id: int):
-    """History of a request, oldest first."""
+    """History of a request, oldest first. Also works for a deleted request
+    (its events are kept); 404 only if there is no request and no events."""
     with engine.connect() as conn:
-        get_request(conn, request_id)   # 404 if it does not exist
         rows = conn.execute(
             text(SQL_EVENTS + " WHERE request_id = :id ORDER BY event_date ASC, id ASC"),
             {"id": request_id},
         ).mappings().all()
+        if not rows:
+            get_request(conn, request_id)   # 404 if it does not exist
     return [dict(row) for row in rows]
 
 
@@ -687,9 +915,82 @@ def lock_locker(locker_id: int):
 # firmware, so they are kept as they are.
 # ---------------------------------------------------------------------------
 
+# Old version (replaced by the one below, which also keeps the readings history)
+# def process_uplink(data: dict):
+#     dev_eui = data["end_device_ids"]["dev_eui"]
+#     state = data["uplink_message"]["decoded_payload"]
+#
+#     now = datetime.now().strftime("%H:%M:%S")
+#     line = (f"[{now}] {dev_eui}: door={state['porta']} "
+#             f"latch={state['trinco']}")
+#     if "ocupado" in state:
+#         line += " locker=" + ("OCCUPIED" if state["ocupado"] else "EMPTY")
+#     if state.get("alerta"):
+#         line += "  <-- ALERT: forced opening!"
+#     print(line, flush=True)
+#
+#     door_open = state["porta"] == "ABERTA"
+#     alert = bool(state.get("alerta", False))
+#
+#     with engine.begin() as conn:
+#         # Previous state (locked until the end of the transaction), to record
+#         # only real changes and not every repeated uplink.
+#         locker = conn.execute(
+#             text("SELECT id, door_open, alert FROM lockers WHERE dev_eui = :dev_eui FOR UPDATE"),
+#             {"dev_eui": dev_eui},
+#         ).mappings().first()
+#
+#         if locker is None:
+#             print(f"  (no locker linked to device {dev_eui})", flush=True)
+#             return {"error": f"No locker linked to device {dev_eui}"}
+#
+#         conn.execute(
+#             text("""
+#                 UPDATE lockers
+#                 SET door_open = :door_open,
+#                     locked = :locked,
+#                     alert = :alert,
+#                     has_item = :has_item,
+#                     last_communication = CURRENT_TIMESTAMP
+#                 WHERE id = :id
+#             """),
+#             {
+#                 "door_open": door_open,
+#                 "locked": state["trinco"] == "TRANCADO",
+#                 "alert": alert,
+#                 "has_item": state.get("ocupado", False),
+#                 "id": locker["id"],
+#             },
+#         )
+#
+#         door_changed = locker["door_open"] is not None and door_open != locker["door_open"]
+#         alert_started = alert and not locker["alert"]
+#
+#         if door_changed or alert_started:
+#             active_request = conn.execute(
+#                 text("""
+#                     SELECT id FROM requests
+#                     WHERE locker_id = :id AND status IN ('Approved', 'Deposited')
+#                     LIMIT 1
+#                 """),
+#                 {"id": locker["id"]},
+#             ).scalar()
+#
+#             if door_changed:
+#                 log_event(conn, "door_opened" if door_open else "door_closed", "sensor",
+#                           request_id=active_request, locker_id=locker["id"])
+#             if alert_started:
+#                 log_event(conn, "alert", "sensor",
+#                           request_id=active_request, locker_id=locker["id"],
+#                           description="Forced opening detected")
+#
+#     return {"success": True}
+
+
 def process_uplink(data: dict):
     dev_eui = data["end_device_ids"]["dev_eui"]
-    state = data["uplink_message"]["decoded_payload"]
+    uplink = data["uplink_message"]
+    state = uplink["decoded_payload"]
 
     now = datetime.now().strftime("%H:%M:%S")
     line = (f"[{now}] {dev_eui}: door={state['porta']} "
@@ -700,12 +1001,25 @@ def process_uplink(data: dict):
         line += "  <-- ALERT: forced opening!"
     print(line, flush=True)
 
-    door_open = state["porta"] == "ABERTA"
-    alert = bool(state.get("alerta", False))
+    # Signal quality (from the TTN / ChirpStack). Empty (NULL) in Wi-Fi mode.
+    signal = (uplink.get("rx_metadata") or [{}])[0]
+    lora = uplink.get("settings", {}).get("data_rate", {}).get("lora", {})
+
+    values = {
+        "dev_eui": dev_eui,
+        "door_open": state["porta"] == "ABERTA",
+        "locked": state["trinco"] == "TRANCADO",
+        "alert": bool(state.get("alerta", False)),
+        "has_item": bool(state.get("ocupado", False)),
+        "rssi": signal.get("rssi"),
+        "snr": signal.get("snr"),
+        "sf": lora.get("spreading_factor"),
+        "received_at": uplink.get("received_at"),
+    }
 
     with engine.begin() as conn:
         # Previous state (locked until the end of the transaction), to record
-        # only real changes and not every repeated uplink.
+        # only real changes in events and not every repeated uplink.
         locker = conn.execute(
             text("SELECT id, door_open, alert FROM lockers WHERE dev_eui = :dev_eui FOR UPDATE"),
             {"dev_eui": dev_eui},
@@ -714,7 +1028,9 @@ def process_uplink(data: dict):
         if locker is None:
             print(f"  (no locker linked to device {dev_eui})", flush=True)
             return {"error": f"No locker linked to device {dev_eui}"}
+        values["locker_id"] = locker["id"]
 
+        # 1. Current state of the locker
         conn.execute(
             text("""
                 UPDATE lockers
@@ -723,19 +1039,28 @@ def process_uplink(data: dict):
                     alert = :alert,
                     has_item = :has_item,
                     last_communication = CURRENT_TIMESTAMP
-                WHERE id = :id
+                WHERE id = :locker_id
             """),
-            {
-                "door_open": door_open,
-                "locked": state["trinco"] == "TRANCADO",
-                "alert": alert,
-                "has_item": state.get("ocupado", False),
-                "id": locker["id"],
-            },
+            values,
         )
 
-        door_changed = locker["door_open"] is not None and door_open != locker["door_open"]
-        alert_started = alert and not locker["alert"]
+        # 2. History: one new row for each message received
+        conn.execute(
+            text("""
+                INSERT INTO readings (locker_id, dev_eui, door_open, locked, has_item,
+                                      alert, rssi, snr, sf, received_at)
+                VALUES (:locker_id, :dev_eui, :door_open, :locked, :has_item,
+                        :alert, :rssi, :snr, :sf,
+                        COALESCE(CAST(:received_at AS TIMESTAMPTZ), now()))
+                ON CONFLICT (dev_eui, received_at) DO NOTHING
+            """),
+            values,
+        )
+
+        # 3. Events (door opened/closed, alert), only when the state changes
+        door_changed = (locker["door_open"] is not None
+                        and values["door_open"] != locker["door_open"])
+        alert_started = values["alert"] and not locker["alert"]
 
         if door_changed or alert_started:
             active_request = conn.execute(
@@ -748,7 +1073,7 @@ def process_uplink(data: dict):
             ).scalar()
 
             if door_changed:
-                log_event(conn, "door_opened" if door_open else "door_closed", "sensor",
+                log_event(conn, "door_opened" if values["door_open"] else "door_closed", "sensor",
                           request_id=active_request, locker_id=locker["id"])
             if alert_started:
                 log_event(conn, "alert", "sensor",
@@ -757,8 +1082,42 @@ def process_uplink(data: dict):
 
     return {"success": True}
 
-#Teste para fazer um uplink simulado sem o XIAO, para testar a API:
-@app.post("/uplink")
+
+@app.get("/api/readings", dependencies=manager_only)
+def list_readings(locker_id: int | None = None, limit: int = Query(100, ge=1, le=1000)):
+    """History of the uplinks received, most recent first."""
+    sql = """
+        SELECT id, locker_id, door_open, locked, has_item, alert,
+               rssi, snr, sf, received_at
+        FROM readings
+    """
+    params = {"limit": limit}
+    if locker_id is not None:
+        sql += " WHERE locker_id = :locker_id"
+        params["locker_id"] = locker_id
+    sql += " ORDER BY received_at DESC LIMIT :limit"
+
+    with engine.connect() as conn:
+        rows = conn.execute(text(sql), params).mappings().all()
+    return [dict(row) for row in rows]
+
+# Simulated uplinks (tests without the XIAO) and the old Wi-Fi mode of the
+# XIAO. Real uplinks arrive by MQTT and do not use this route. It writes the
+# locker state directly, so it requires the header
+# "X-Uplink-Key: <UPLINK_API_KEY from .env>" (a key of its own: if the Wi-Fi
+# firmware leaks it, only uplinks are exposed, not the manager endpoints).
+uplink_key_header = APIKeyHeader(name="X-Uplink-Key", auto_error=False)
+
+
+def require_uplink_key(key: str | None = Security(uplink_key_header)):
+    expected = os.environ.get("UPLINK_API_KEY")
+    if not expected:
+        raise HTTPException(status_code=503, detail="UPLINK_API_KEY is not configured on the server")
+    if key is None or not secrets.compare_digest(key, expected):
+        raise HTTPException(status_code=401, detail="Invalid or missing uplink key")
+
+
+@app.post("/uplink", dependencies=[Depends(require_uplink_key)])
 def receive_uplink(data: dict):
     return process_uplink(data)
 

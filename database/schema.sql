@@ -33,7 +33,9 @@ CREATE TABLE requests (
         CONSTRAINT requests_status_check
         CHECK (status IN ('Pending', 'Approved', 'Rejected', 'Deposited', 'Collected')),
     locker_id INTEGER REFERENCES lockers(id),
-    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    pin_hash TEXT,                                  -- pbkdf2 hash of the PIN emailed at Deposited
+    pin_created_at TIMESTAMPTZ                      -- (never the PIN itself; cleared at Collected)
 );
 CREATE INDEX requests_student_number_idx ON requests (student_number);
 CREATE INDEX requests_locker_id_idx ON requests (locker_id);
@@ -48,9 +50,11 @@ CREATE TABLE events (
     event_type  VARCHAR(30) NOT NULL,  -- request_created, status_changed, locker_assigned,
                                        -- locker_unassigned, door_opened, door_closed, alert,
                                        -- unlock_requested, lock_requested,
-                                       -- locker_activated, locker_deactivated
+                                       -- locker_activated, locker_deactivated, request_deleted,
+                                       -- pin_sent, pin_email_failed
     source      VARCHAR(20) NOT NULL,  -- student_form, manager, sensor
-    request_id  INTEGER REFERENCES requests(id) ON DELETE CASCADE,
+    request_id  INTEGER,               -- no foreign key on purpose: when a request is
+                                       -- deleted, its events stay with the old id
     locker_id   INTEGER REFERENCES lockers(id)  ON DELETE SET NULL,
     old_status  VARCHAR(20),           -- only in status_changed
     new_status  VARCHAR(20),
@@ -58,6 +62,24 @@ CREATE TABLE events (
 );
 CREATE INDEX events_request_id_idx ON events (request_id);
 CREATE INDEX events_locker_id_idx  ON events (locker_id);
+
+-- History of the uplinks: one row per message received (GET /api/readings).
+-- rssi/snr/sf come from the TTN or ChirpStack; NULL in Wi-Fi mode.
+CREATE TABLE readings (
+    id          SERIAL PRIMARY KEY,
+    locker_id   INTEGER REFERENCES lockers(id) ON DELETE SET NULL,
+    dev_eui     VARCHAR(16) NOT NULL,
+    door_open   BOOLEAN NOT NULL,
+    locked      BOOLEAN NOT NULL,
+    has_item    BOOLEAN NOT NULL,
+    alert       BOOLEAN NOT NULL,
+    rssi        INTEGER,
+    snr         REAL,
+    sf          SMALLINT,
+    received_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (dev_eui, received_at)      -- the same message received twice is stored once
+);
+CREATE INDEX readings_locker_id_idx ON readings (locker_id, received_at DESC);
 
 -- Dates are TIMESTAMPTZ: stored as an absolute instant and returned by the API
 -- with the offset (e.g. "2026-07-15T10:00:00+00:00"), so the app converts them
@@ -93,3 +115,11 @@ INSERT INTO requests (student, student_number, material) VALUES ('Test Student',
 
 -- Deactivate lockers instead of deleting them (already applied on Neon, 2026-12-01):
 -- ALTER TABLE lockers ADD COLUMN active BOOLEAN NOT NULL DEFAULT TRUE;
+
+-- Keep the events of deleted requests (already applied on Neon, 2026-12-01):
+-- ALTER TABLE events DROP CONSTRAINT events_request_id_fkey;
+
+-- PIN emailed when the request is Deposited (already applied on Neon, 2026-12-30):
+-- ALTER TABLE requests ADD COLUMN pin_hash TEXT, ADD COLUMN pin_created_at TIMESTAMPTZ;
+
+-- Readings history (already applied on Neon, 2027-01-02): CREATE TABLE readings (see above)

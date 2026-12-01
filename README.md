@@ -74,7 +74,7 @@ O servo é controlado por PWM direto (LEDC), sem a biblioteca ESP32Servo.
 |---|---|
 | `sensor_porta_sem_leds.ino` | Fase 2: porta + trinco, sem rádio |
 | `teste_radio.ino` | Confirma que o rádio SX1262 responde (`radio.begin() = 0`) |
-| `cacifo_wifi.ino` / `cacifo_wifi_v2.ino` | Modo Wi-Fi: envia JSON para `http://<IP>:8000/uplink` (v2 inclui ocupação) |
+| `cacifo_wifi.ino` / `cacifo_wifi_v2.ino` | Modo Wi-Fi: envia JSON para `http://<IP>:8000/uplink` (v2 inclui ocupação). Tem de enviar o cabeçalho `X-Uplink-Key` |
 | `cacifo_lorawan_abp.ino` | **Versão principal**: LoRaWAN em ABP |
 
 Comandos no Serial Monitor: `a` = abrir trinco, `f` = fechar trinco, `e` = estado.
@@ -142,17 +142,18 @@ function decodeUplink(input) {
 ```
 API-Gestão-Cacifos/
 ├── .venv/
-├── .env            ← DATABASE_URL, TTN_API_KEY, MANAGER_API_KEY, TTN_WEBHOOK_SECRET e NGROK_*; não vai para o Git
+├── .env            ← DATABASE_URL, TTN_API_KEY, MANAGER_API_KEY, UPLINK_API_KEY, CHIRPSTACK_*, BREVO_API_KEY, EMAIL_*...; não vai para o Git
 ├── database/       ← tudo o que é da base de dados
 │   ├── connection.py ← ligação à Neon (SQLAlchemy); escolhe TCP ou WebSocket
 │   ├── neon_websocket.py ← proxy local: PostgreSQL dentro de wss:// (porta 443)
-│   ├── schema.sql    ← tabelas lockers, students, requests e events
+│   ├── schema.sql    ← tabelas lockers, students, requests, events e readings
 │   └── teste_db.py   ← teste rápido da ligação
 ├── static/         ← formulário do aluno (servido pela API em /)
 │   ├── index.html
 │   └── logo-unips.svg
 ├── main.py         ← endpoints, chave de API, histórico (log_event) + process_uplink
 ├── mqtt_ttn.py     ← cliente MQTT do TTN
+├── email_brevo.py  ← envio de emails (PIN) pela API do Brevo
 ├── tunel_webhook.py ← túnel ngrok + webhook do TTN (redes sem MQTT)
 └── requirements.txt
 ```
@@ -196,8 +197,9 @@ Pending ──► Approved ──► Deposited ──► Collected
 | POST | `/api/requests` | Cria um pedido (website). Corpo: `{"student": "...", "student_number": "2026100001", "material": "..."}` |
 | GET | `/api/requests/{id}` | Detalhe do pedido, com o estado do cacifo atribuído |
 | GET | `/api/requests/{id}/events` | Histórico do pedido (mais antigo primeiro) |
-| PUT | `/api/requests/{id}/approve` · `/reject` | Pending → Approved / Rejected |
-| PUT | `/api/requests/{id}/deposited` | Approved (com cacifo) → Deposited |
+| PUT | `/api/requests/{id}/approve` · `/reject` | Pending → Approved / Rejected. Ao rejeitar, envia um email ao aluno a pedir um novo pedido (resposta: `email` = `sent` / `failed` / `no_email`) |
+| PUT | `/api/requests/{id}/deposited` | Approved (com cacifo) → Deposited; envia ao aluno um email com o PIN. Resposta: `pin_email` = `sent` / `failed` / `no_email` |
+| POST | `/api/requests/{id}/resend-pin` | Gera um PIN **novo** (o antigo deixa de valer) e envia-o por email; só em Deposited. Falha no envio → 502 |
 | PUT | `/api/requests/{id}/collected` | Deposited → Collected (liberta o cacifo) |
 | PUT | `/api/requests/{id}/locker/{locker_id}` | Atribui ou troca o cacifo de um pedido Approved |
 | PUT | `/api/requests/{id}/unassign` | Retira o cacifo de um pedido Approved |
@@ -205,11 +207,13 @@ Pending ──► Approved ──► Deposited ──► Collected
 | GET | `/api/lockers/free` | Cacifos livres (diálogo "Atribuir cacifo") |
 | GET | `/api/lockers/{id}` | Detalhe do cacifo, com os últimos 10 pedidos |
 | GET | `/api/lockers/{id}/events?limit=50` | Histórico do cacifo: ações do gestor e eventos do sensor (mais recente primeiro) |
+| GET | `/api/events?after_id=&type=&source=&locker_id=&request_id=&limit=100` | Feed global de eventos (todos os pedidos e cacifos), mais antigo primeiro; para notificações por polling |
+| GET | `/api/readings?locker_id=&limit=100` | Histórico dos uplinks (uma linha por mensagem, com RSSI/SNR/SF), mais recente primeiro; `limit` 1 a 1000 |
 | POST | `/api/lockers/{id}/unlock` · `/lock` | Destranca / tranca o cacifo por downlink no ChirpStack (entregue após o próximo uplink) |
-| DELETE | `/api/requests/{id}` | Apaga um pedido `Pending`, `Rejected` ou `Collected` (e os eventos dele); ativo → 409 |
+| DELETE | `/api/requests/{id}` | Apaga um pedido `Pending`, `Rejected` ou `Collected` (o histórico fica); ativo → 409 |
 | DELETE | `/api/students/{student_number}` | Apaga o aluno e todos os pedidos dele (RGPD); com pedido ativo → 409 |
 | PUT | `/api/lockers/{id}/deactivate` · `/activate` | Desativa / reativa o cacifo (em vez de o apagar: o histórico fica). Com pedido ativo → 409 |
-| POST | `/uplink` | Recebe um evento do cacifo (modo Wi-Fi ou testes) |
+| POST | `/uplink` | Recebe um evento do cacifo (modo Wi-Fi ou testes). Exige `X-Uplink-Key` (= `UPLINK_API_KEY`) |
 
 Respostas de erro:
 
@@ -226,7 +230,12 @@ Documentação automática e testes: `http://localhost:8000/docs` (botão **Try 
 ### Autenticação do gestor (chave de API)
 
 Todos os endpoints `/api/...` exigem o cabeçalho `X-API-Key`, **exceto** `POST /api/requests`
-(formulário do aluno). O formulário (`/`) e o `/uplink` também ficam abertos.
+(formulário do aluno). O formulário (`/`) também fica aberto.
+
+O `POST /uplink` (uplinks simulados e modo Wi-Fi do XIAO) tem uma **chave própria**: exige o cabeçalho
+`X-Uplink-Key` igual a `UPLINK_API_KEY` no `.env` (sem ela → 401; servidor sem a chave configurada →
+503). É separada da `MANAGER_API_KEY` para que, se o firmware Wi-Fi a deixar escapar, só fique exposto o
+envio de uplinks e não a gestão. Os uplinks reais chegam por MQTT e não usam este endpoint.
 
 - A chave está no `.env`: `MANAGER_API_KEY=...` (gerar uma nova com
   `python -c "import secrets; print(secrets.token_urlsafe(32))"`).
@@ -243,6 +252,45 @@ Todos os endpoints `/api/...` exigem o cabeçalho `X-API-Key`, **exceto** `POST 
       }
       .build()
   ```
+
+### Emails ao aluno
+
+| Quando | Email | Eventos |
+|---|---|---|
+| Pedido **Rejected** | "Pedido #N não aceite": pede ao aluno para submeter um novo pedido (com link se `FORM_URL` estiver no `.env`) | `rejection_sent` / `rejection_email_failed` |
+| Pedido **Deposited** | "Material pronto no cacifo N", com o PIN (ver abaixo) | `pin_sent` / `pin_email_failed` |
+
+Os emails vão para `<número de aluno>@estudantes.ips.pt`. Se o envio falhar, a mudança de estado
+mantém-se e a falha fica no histórico com o motivo.
+
+### PIN por email (pedido Deposited)
+
+Quando o gestor marca um pedido como **Deposited**, a API gera um PIN aleatório de 6 dígitos e envia-o
+por email para `<número de aluno>@estudantes.ips.pt`, com o número do cacifo e o material
+(`email_brevo.py`, API HTTPS do Brevo, porta 443).
+
+- Só fica guardado o **hash** do PIN (`requests.pin_hash`, pbkdf2 com salt), nunca o PIN; também não
+  aparece em nenhuma resposta da API nem no terminal.
+- Se o email falhar, o pedido fica Deposited na mesma: a falha fica no histórico (`pin_email_failed`)
+  e o gestor usa `POST /api/requests/{id}/resend-pin`, que gera um PIN novo.
+- Ao passar a **Collected**, o PIN é apagado e deixa de valer.
+- A validação do PIN para abrir o cacifo (teclado no cacifo ou página web) ainda está por decidir;
+  a função `verify_pin` já existe em `main.py`.
+
+Configuração no `.env` (conta gratuita no Brevo, remetente confirmado em **Senders**, chave em
+**SMTP & API → API Keys**; em **Security → Authorised IPs** desativar a restrição de IPs):
+
+```
+BREVO_API_KEY=xkeysib-...
+EMAIL_FROM=...                    # remetente confirmado no Brevo
+EMAIL_FROM_NAME=Cacifos UNIPS
+EMAIL_REPLY_TO=...                # opcional; por omissão = EMAIL_FROM
+EMAIL_STUDENT_DOMAIN=estudantes.ips.pt   # opcional
+FORM_URL=http://<IP-do-PC>:8000/         # opcional: link do formulário no email de rejeição
+```
+
+Com um remetente gratuito (Hotmail, Gmail) o Brevo envia de `...@<id>.brevosend.com` para o email não
+ir para o spam; o nome "Cacifos UNIPS" mantém-se e as respostas vão para o `EMAIL_REPLY_TO`.
 
 ### Formulário do aluno
 
@@ -275,11 +323,51 @@ Cada ação fica registada automaticamente, na mesma transação da ação:
 | `locker_assigned` / `locker_unassigned` | Atribuir, trocar ou retirar o cacifo | `manager` |
 | `unlock_requested` / `lock_requested` | Gestor pede para destrancar / trancar (downlink em fila) | `manager` |
 | `locker_deactivated` / `locker_activated` | Gestor desativa / reativa um cacifo | `manager` |
+| `request_deleted` | Gestor apaga um pedido (ou o aluno dele); os eventos anteriores do pedido ficam | `manager` |
+| `pin_sent` / `pin_email_failed` | Email com o PIN enviado / falhou (a descrição diz porquê) | `manager` |
+| `rejection_sent` / `rejection_email_failed` | Email de pedido rejeitado enviado / falhou | `manager` |
 | `door_opened` / `door_closed` | A porta muda de estado (uplinks repetidos não geram eventos) | `sensor` |
 | `alert` | Começa um alerta de abertura forçada | `sensor` |
 
 Consultar: `GET /api/requests/{id}/events` e `GET /api/lockers/{id}/events`, ou no Neon
 `SELECT * FROM events ORDER BY id DESC;`. Os pedidos criados antes do histórico não têm eventos.
+
+#### Feed global de eventos (notificações na app)
+
+`GET /api/events` devolve os eventos de **todos** os pedidos e cacifos, do mais antigo para o mais
+recente, com o nome do aluno do pedido (`student`, `null` se o pedido foi apagado).
+
+- **Polling:** a app guarda o maior `id` que recebeu e pergunta de X em X segundos
+  `GET /api/events?after_id=<esse id>`. Lista vazia = nada de novo. Os ids nunca se repetem nem
+  andam para trás, por isso nenhum evento se perde nem aparece duas vezes.
+- **Sem `after_id`:** os últimos `limit` eventos (ecrã "Atividade recente").
+- **Filtros:** `type` (repetir para vários: `?type=alert&type=door_opened`), `source`
+  (`student_form`, `manager`, `sensor`), `locker_id`, `request_id`. Tipo desconhecido → 422.
+- **`limit`:** 1 a 500 (por omissão 100). Se vierem `limit` eventos, pode haver mais: pedir de novo
+  com o último id.
+
+```kotlin
+// Exemplo (app): notificar alertas e pedidos novos
+val novos = api.events(afterId = ultimoId)          // GET /api/events?after_id=...
+novos.forEach { if (it.eventType == "alert") notificar("Abertura forçada no cacifo ${it.lockerId}") }
+if (novos.isNotEmpty()) ultimoId = novos.last().id
+```
+
+### Leituras dos sensores (tabela `readings`)
+
+Cada uplink recebido (TTN, ChirpStack ou `/uplink`) grava **uma linha nova** em `readings`, com
+o estado completo do cacifo e a qualidade do sinal. Ao contrário dos `events`, grava também as
+mensagens repetidas (heartbeats), por isso serve para gráficos e para ver quando o cacifo comunicou.
+
+| Coluna | Significado |
+|---|---|
+| `door_open`, `locked`, `has_item`, `alert` | Estado enviado pelo XIAO nessa mensagem |
+| `rssi`, `snr` | Sinal no gateway que recebeu (dBm / dB); `null` em modo Wi-Fi |
+| `sf` | Spreading factor usado (7 a 12); `null` em modo Wi-Fi |
+| `received_at` | Hora de receção no TTN / ChirpStack (ou da API, se não vier) |
+
+A mesma mensagem recebida duas vezes (mesmo `dev_eui` e `received_at`) só é gravada uma vez.
+Consultar: `GET /api/readings?locker_id=1&limit=20` (chave do gestor).
 
 ### Integração MQTT com o TTN (publish/subscribe)
 
@@ -422,15 +510,19 @@ Drivers: `psycopg[binary]` para `postgresql+psycopg://` (ou `psycopg2-binary` pa
   `status_changed`, `locker_assigned`, `locker_unassigned`, `door_opened`, `door_closed`, `alert`),
   `source` (`student_form`, `manager`, `sensor`), `request_id`, `locker_id`, `old_status`, `new_status`,
   `description`. Os eventos do sensor só são gravados quando a porta muda ou o alerta começa.
-  Apagar um pedido apaga os eventos dele.
+  Apagar um pedido (ou um aluno) **não apaga** os eventos: ficam com o número do pedido antigo e
+  é gravado um evento `request_deleted`. Os eventos não guardam nomes nem números de aluno.
+- **readings** (uma linha por uplink): `id`, `locker_id`, `dev_eui`, `door_open`, `locked`,
+  `has_item`, `alert`, `rssi`, `snr`, `sf`, `received_at`. Único por (`dev_eui`, `received_at`).
 
 Relações e regras na base de dados:
 
 ```
 students.student_number ◄── requests.student_number   (ON UPDATE CASCADE)
 lockers.id              ◄── requests.locker_id
-requests.id             ◄── events.request_id          (ON DELETE CASCADE)
+requests.id             ┄┄┄ events.request_id          (sem chave estrangeira: o histórico fica)
 lockers.id              ◄── events.locker_id           (ON DELETE SET NULL)
+lockers.id              ◄── readings.locker_id         (ON DELETE SET NULL)
 ```
 
 - O pedido **ativo** de um cacifo é o que tem esse `locker_id` e está `Approved` ou `Deposited`
@@ -449,8 +541,11 @@ lockers.id              ◄── events.locker_id           (ON DELETE SET NULL
 2. **API → Neon:** com a API a correr, noutro terminal:
 
    ```powershell
-   Invoke-RestMethod -Uri http://localhost:8000/uplink -Method Post -ContentType "application/json" -Body '{"end_device_ids":{"device_id":"cacifo-01-abp","dev_eui":"<DevEUI>"},"uplink_message":{"decoded_payload":{"porta":"ABERTA","trinco":"DESTRANCADO","alerta":false,"ocupado":false}}}'
+   $chave = ((Get-Content .env | Where-Object { $_ -like 'UPLINK_API_KEY=*' }) -split '=',2)[1]
+   Invoke-RestMethod -Uri http://localhost:8000/uplink -Method Post -ContentType "application/json" -Headers @{ "X-Uplink-Key" = $chave } -Body '{"end_device_ids":{"device_id":"cacifo-01-abp","dev_eui":"<DevEUI>"},"uplink_message":{"decoded_payload":{"porta":"ABERTA","trinco":"DESTRANCADO","alerta":false,"ocupado":false}}}'
    ```
+
+   A primeira linha lê a `UPLINK_API_KEY` do `.env` (correr na pasta do projeto).
 
    Confirmar na Neon: `SELECT id, door_open, locked, last_communication FROM lockers WHERE id = 1;`
 3. **TTN → MQTT → API → Neon:** no TTN, `cacifo-01-abp` → **Messaging → Simulate uplink**,
@@ -508,8 +603,8 @@ lockers.id              ◄── events.locker_id           (ON DELETE SET NULL
 __pycache__/
 ```
 
-Nunca publicar a connection string da Neon, a API key do TTN, a `MANAGER_API_KEY` nem as chaves
-LoRaWAN. A `MANAGER_API_KEY` vai em texto simples enquanto a API não tiver HTTPS: serve para a rede
+Nunca publicar a connection string da Neon, a API key do TTN, a `MANAGER_API_KEY`, a `UPLINK_API_KEY`,
+a `BREVO_API_KEY` nem as chaves LoRaWAN. A `MANAGER_API_KEY` vai em texto simples enquanto a API não tiver HTTPS: serve para a rede
 local; ao publicar a API na internet, usar HTTPS. Se a chave vazar, gerar outra, atualizar o `.env`,
 reiniciar a API e atualizar a app.
 As chaves partilhadas durante o desenvolvimento devem ser regeneradas no TTN no fim do projeto.
